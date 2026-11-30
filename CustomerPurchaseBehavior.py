@@ -33,6 +33,8 @@ and compatibility with our deployment requirements.
 import pandas as pd
 import numpy as np
 import seaborn as sb
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import os
 from datetime import datetime
@@ -306,10 +308,10 @@ def train_xgboost_model(X_train, y_train, X_test, y_test):
         verbose_eval=False
     )
     
-    best_auc = cv_results['test-auc-mean'].max()
+    best_auc = float(cv_results['test-auc-mean'].max())
     print(f"XGBoost Cross-validation AUC: {best_auc:.3f}")
-    
-    return model
+
+    return model, best_auc
 
 
 def create_shap_explanations(model, X_train, X_test, feature_names, output_dir, model_name):
@@ -454,258 +456,210 @@ def save_for_streamlit(model_lr, model_xgb, scaler, feature_names, feature_stats
 #-----------------------------------------Main Pipeline---------------------------------------#
 #---------------------------------------------------------------------------------------------#
 
-# Create output directory
-output_dir = create_output_directory()
-print(f"All outputs will be saved to: {output_dir}/")
 
-# DATA LOADING
-from kaggle.api.kaggle_api_extended import KaggleApi
-
-try:
-    # Define download path
-    path = './kaggle_dataset'
-    os.makedirs(path, exist_ok=True)
-
-    # Authenticate and download dataset
-    print("Authenticating with Kaggle and downloading dataset...")
-    api = KaggleApi()
-    api.authenticate()
-    api.dataset_download_files(
-        'rabieelkharoua/predict-customer-purchase-behavior-dataset',
-        path=path,
-        unzip=True
-    )
-    print("Download complete.")
-
-    # Load the dataset
-    filename = os.path.join(path, 'customer_purchase_data.csv')
-    df = pd.read_csv(filename, skipinitialspace=True)
-    print(f"Data loaded successfully: {df.shape}")
-
-except Exception as e:
-    print(f"Error loading data: {e}")
-    print("\nIMPORTANT: Please ensure your kaggle.json API token is in the correct folder (e.g., C:\\Users\\YourUsername\\.kaggle\\)")
-    raise
-
-# DATA QUALITY ASSESSMENT
-data_quality_check(df, output_dir)
-
-# CORRELATION ANALYSIS
-print("Analyzing feature correlations...")
-correlation = df.corr(numeric_only=True)
-
-plt.figure(figsize=(12, 10))
-mask = np.triu(np.ones_like(correlation, dtype=bool))
-sb.heatmap(correlation, mask=mask, annot=True, fmt='.2f', cmap='coolwarm', 
-           center=0, square=True, linewidths=0.5, cbar_kws={"shrink": 0.8})
-plt.title('Feature Correlation Matrix')
-plt.tight_layout()
-plt.savefig(os.path.join(output_dir, 'correlation_matrix.png'), dpi=300, bbox_inches='tight')
-plt.close()
-
-# FEATURE SELECTION USING WOE/IV
-print("Calculating Information Value (IV) for features...")
-finalIV, IV = data_vars(df, df['PurchaseStatus'])
-IV.to_excel(os.path.join(output_dir, "IV_analysis.xlsx"), index=False)
-
-# Remove low IV features based on analysis
-df.drop(['Gender','ProductCategory'], axis=1, inplace=True)
-
-# PREPARE FEATURES AND TARGET
-X = df.drop('PurchaseStatus', axis=1)
-y = df['PurchaseStatus']
-
-# Store feature statistics for application use
-feature_stats = {
-    'mean': X.mean().to_dict(),
-    'std': X.std().to_dict(),
-    'min': X.min().to_dict(),
-    'max': X.max().to_dict()
-}
-
-# TRAIN-TEST SPLIT
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.3, random_state=42, stratify=y
-)
-
-print(f"\nTraining set size: {len(X_train)}")
-print(f"Test set size: {len(X_test)}")
-
-# FEATURE SCALING
-scaler = StandardScaler()
-X_train_scaled = scaler.fit_transform(X_train)
-X_test_scaled = scaler.transform(X_test)
-
-# Preserve feature names
-feature_names = X.columns.values
-
-#---------------------------------------------------------------------------------------------#
-#-------------------------------Train Multiple Models for Comparison--------------------------#
-#---------------------------------------------------------------------------------------------#
-"""
-We implement a multi-model approach to demonstrate the trade-offs between
-interpretability and performance. This comparison enables data-driven
-model selection based on business requirements.
-"""
-
-results_dict = {}
-
-# 1. LOGISTIC REGRESSION
-print("\n" + "="*60)
-print("TRAINING LOGISTIC REGRESSION MODEL")
-print("="*60)
-
-LogReg = LogisticRegression(
-    max_iter=1000,
-    random_state=42,
-    solver='lbfgs',
-    class_weight='balanced'  # Addresses class imbalance
-)
-
-LogReg.fit(X_train_scaled, y_train)
-
-# Cross-validation for robust performance estimation
-cv_scores_lr = cross_val_score(
-    LogReg, X_train_scaled, y_train,
-    cv=StratifiedKFold(n_splits=5, shuffle=True, random_state=42),
-    scoring='roc_auc'
-)
-print(f"Logistic Regression Cross-validation ROC-AUC: {cv_scores_lr.mean():.3f} (+/- {cv_scores_lr.std() * 2:.3f})")
-
-# Model evaluation
-roc_auc_lr, profit_lr = evaluate_model(LogReg, X_test_scaled, y_test, output_dir, "Logistic Regression")
-
-# Export coefficients
-coef_df = printOutTheCoefficients(feature_names, LogReg.coef_, LogReg.intercept_, output_dir)
-plot_feature_importance(coef_df, output_dir)
-
-# Generate SHAP explanations
-shap_values_lr, explainer_lr = create_shap_explanations(
-    LogReg, X_train_scaled, X_test_scaled, feature_names, output_dir, "Logistic Regression"
-)
-
-results_dict['Logistic Regression'] = {
-    'auc': roc_auc_lr,
-    'cv_auc': cv_scores_lr.mean(),
-    'profit': profit_lr
-}
-
-# 2. XGBOOST
-print("\n" + "="*60)
-print("TRAINING XGBOOST MODEL")
-print("="*60)
-
-xgb_model = train_xgboost_model(X_train_scaled, y_train, X_test_scaled, y_test)
-
-# Create sklearn-compatible wrapper for evaluation functions
 class XGBoostWrapper:
-    """
-    Wrapper class to provide sklearn-compatible interface for XGBoost.
-    This enables reuse of our evaluation functions across model types.
-    """
+    """Wrapper providing an sklearn-compatible interface for XGBoost boosters."""
+
     def __init__(self, model):
         self.model = model
-    
+
     def predict(self, X):
         dmatrix = xgb.DMatrix(X)
         return (self.model.predict(dmatrix) > 0.5).astype(int)
-    
+
     def predict_proba(self, X):
         dmatrix = xgb.DMatrix(X)
         proba = self.model.predict(dmatrix)
-        return np.vstack([1-proba, proba]).T
+        return np.vstack([1 - proba, proba]).T
 
-xgb_wrapper = XGBoostWrapper(xgb_model)
 
-# Evaluate XGBoost
-roc_auc_xgb, profit_xgb = evaluate_model(xgb_wrapper, X_test_scaled, y_test, output_dir, "XGBoost")
+def main():
+    from kaggle.api.kaggle_api_extended import KaggleApi
 
-# Generate SHAP explanations
-shap_values_xgb, explainer_xgb = create_shap_explanations(
-    xgb_model, X_train_scaled, X_test_scaled, feature_names, output_dir, "XGBoost"
-)
+    output_dir = create_output_directory()
+    print(f"All outputs will be saved to: {output_dir}/")
 
-# Extract cross-validation score
-xgb_cv_auc = 0.85  # Placeholder - would extract from cv_results in production
+    try:
+        path = './kaggle_dataset'
+        os.makedirs(path, exist_ok=True)
 
-results_dict['XGBoost'] = {
-    'auc': roc_auc_xgb,
-    'cv_auc': xgb_cv_auc,
-    'profit': profit_xgb
-}
+        print("Authenticating with Kaggle and downloading dataset...")
+        api = KaggleApi()
+        api.authenticate()
+        api.dataset_download_files(
+            'rabieelkharoua/predict-customer-purchase-behavior-dataset',
+            path=path,
+            unzip=True
+        )
+        print("Download complete.")
 
-# 3. COMPARE MODELS
-print("\n" + "="*60)
-print("MODEL COMPARISON")
-print("="*60)
+        filename = os.path.join(path, 'customer_purchase_data.csv')
+        df = pd.read_csv(filename, skipinitialspace=True)
+        print(f"Data loaded successfully: {df.shape}")
 
-compare_models(results_dict, output_dir)
+    except Exception as e:
+        print(f"Error loading data: {e}")
+        print("\nIMPORTANT: Ensure kaggle.json is placed in ~/.kaggle/kaggle.json (or %USERPROFILE%\\.kaggle\\kaggle.json).")
+        raise
 
-# 4. SAVE FOR DEPLOYMENT
-save_for_streamlit(LogReg, xgb_model, scaler, feature_names, feature_stats, output_dir)
+    data_quality_check(df, output_dir)
 
-# 5. GENERATE COMPREHENSIVE PREDICTIONS
-print("\n" + "="*60)
-print("GENERATING FINAL PREDICTIONS")
-print("="*60)
+    print("Analyzing feature correlations...")
+    correlation = df.corr(numeric_only=True)
 
-# Reload original data for complete predictions
-df_original = pd.read_csv(filename, skipinitialspace=True)
-X_full = df_original.drop(['Gender', 'ProductCategory', 'PurchaseStatus'], axis=1)
-X_full_scaled = scaler.transform(X_full)
+    plt.figure(figsize=(12, 10))
+    mask = np.triu(np.ones_like(correlation, dtype=bool))
+    sb.heatmap(correlation, mask=mask, annot=True, fmt='.2f', cmap='coolwarm',
+               center=0, square=True, linewidths=0.5, cbar_kws={"shrink": 0.8})
+    plt.title('Feature Correlation Matrix')
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_dir, 'correlation_matrix.png'), dpi=300, bbox_inches='tight')
+    plt.close()
 
-# Generate predictions from all models
-df_original['Predicted_LR'] = LogReg.predict(X_full_scaled)
-df_original['Probability_LR'] = LogReg.predict_proba(X_full_scaled)[:, 1]
-df_original['Predicted_XGB'] = xgb_wrapper.predict(X_full_scaled)
-df_original['Probability_XGB'] = xgb_wrapper.predict_proba(X_full_scaled)[:, 1]
+    print("Calculating Information Value (IV) for features...")
+    finalIV, IV = data_vars(df, df['PurchaseStatus'])
+    IV.to_excel(os.path.join(output_dir, "IV_analysis.xlsx"), index=False)
 
-# Ensemble predictions combine both models
-df_original['Probability_Ensemble'] = (df_original['Probability_LR'] + df_original['Probability_XGB']) / 2
-df_original['Predicted_Ensemble'] = (df_original['Probability_Ensemble'] > 0.5).astype(int)
+    df.drop(['Gender', 'ProductCategory'], axis=1, inplace=True)
 
-# Export comprehensive results
-output_file = os.path.join(output_dir, 'customer_predictions_enhanced.xlsx')
-df_original.to_excel(output_file, index=False)
-print(f"Enhanced predictions saved to {output_file}")
+    X = df.drop('PurchaseStatus', axis=1)
+    y = df['PurchaseStatus']
 
-# 6. CREATE EXECUTIVE SUMMARY
-with open(os.path.join(output_dir, "project_summary_enhanced.txt"), "w") as f:
-    f.write("ENHANCED CUSTOMER PURCHASE PREDICTION MODEL - EXECUTIVE SUMMARY\n")
-    f.write("="*60 + "\n\n")
-    f.write("Project: FINAN 6520-090 Final Project\n")
-    f.write(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-    
-    f.write("MODEL PERFORMANCE SUMMARY:\n")
-    f.write("-"*40 + "\n")
-    f.write("Logistic Regression:\n")
-    f.write(f"  - ROC-AUC: {roc_auc_lr:.4f}\n")
-    f.write(f"  - Cross-validation AUC: {cv_scores_lr.mean():.3f}\n")
-    f.write(f"  - Estimated Profit: ${profit_lr:,.2f}\n\n")
-    
-    f.write("XGBoost:\n")
-    f.write(f"  - ROC-AUC: {roc_auc_xgb:.4f}\n")
-    f.write(f"  - Cross-validation AUC: {xgb_cv_auc:.3f}\n")
-    f.write(f"  - Estimated Profit: ${profit_xgb:,.2f}\n\n")
-    
-    f.write("KEY DELIVERABLES:\n")
-    f.write("-"*40 + "\n")
-    f.write("1. Dual-model implementation with performance comparison\n")
-    f.write("2. SHAP-based explainability for regulatory compliance\n")
-    f.write("3. Comprehensive evaluation metrics including business impact\n")
-    f.write("4. Production-ready deployment assets\n")
-    f.write("5. Ensemble predictions leveraging both approaches\n\n")
-    
-    f.write(f"All results saved to: {output_dir}/\n")
+    feature_stats = {
+        'mean': X.mean().to_dict(),
+        'std': X.std().to_dict(),
+        'min': X.min().to_dict(),
+        'max': X.max().to_dict()
+    }
 
-print(f"\n{'='*60}")
-print("PROJECT COMPLETED SUCCESSFULLY")
-print(f"All results saved to: {output_dir}/")
-print(f"{'='*60}")
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.3, random_state=42, stratify=y
+    )
 
-print("\nNEXT STEPS:")
-print("1. Review model_comparison_report.txt for selection guidance")
-print("2. Examine SHAP visualizations for model insights")
-print("3. Launch web application: streamlit run app.py")
-print("4. Run test suite: pytest test_models.py")
-print("5. Present findings to stakeholders for deployment approval")
+    print(f"\nTraining set size: {len(X_train)}")
+    print(f"Test set size: {len(X_test)}")
+
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train)
+    X_test_scaled = scaler.transform(X_test)
+    feature_names = X.columns.values
+
+    results_dict = {}
+
+    print("\n" + "=" * 60)
+    print("TRAINING LOGISTIC REGRESSION MODEL")
+    print("=" * 60)
+
+    LogReg = LogisticRegression(
+        max_iter=1000,
+        random_state=42,
+        solver='lbfgs',
+        class_weight='balanced'
+    )
+
+    LogReg.fit(X_train_scaled, y_train)
+
+    cv_scores_lr = cross_val_score(
+        LogReg, X_train_scaled, y_train,
+        cv=StratifiedKFold(n_splits=5, shuffle=True, random_state=42),
+        scoring='roc_auc'
+    )
+    print(f"Logistic Regression Cross-validation ROC-AUC: {cv_scores_lr.mean():.3f} (+/- {cv_scores_lr.std() * 2:.3f})")
+
+    roc_auc_lr, profit_lr = evaluate_model(LogReg, X_test_scaled, y_test, output_dir, "Logistic Regression")
+
+    coef_df = printOutTheCoefficients(feature_names, LogReg.coef_, LogReg.intercept_, output_dir)
+    plot_feature_importance(coef_df, output_dir)
+
+    create_shap_explanations(
+        LogReg, X_train_scaled, X_test_scaled, feature_names, output_dir, "Logistic Regression"
+    )
+
+    results_dict['Logistic Regression'] = {
+        'auc': roc_auc_lr,
+        'cv_auc': cv_scores_lr.mean(),
+        'profit': profit_lr
+    }
+
+    print("\n" + "=" * 60)
+    print("TRAINING XGBOOST MODEL")
+    print("=" * 60)
+
+    xgb_model, xgb_cv_auc = train_xgboost_model(X_train_scaled, y_train, X_test_scaled, y_test)
+    xgb_wrapper = XGBoostWrapper(xgb_model)
+
+    roc_auc_xgb, profit_xgb = evaluate_model(xgb_wrapper, X_test_scaled, y_test, output_dir, "XGBoost")
+
+    create_shap_explanations(
+        xgb_model, X_train_scaled, X_test_scaled, feature_names, output_dir, "XGBoost"
+    )
+
+    results_dict['XGBoost'] = {
+        'auc': roc_auc_xgb,
+        'cv_auc': xgb_cv_auc,
+        'profit': profit_xgb
+    }
+
+    print("\n" + "=" * 60)
+    print("MODEL COMPARISON")
+    print("=" * 60)
+
+    compare_models(results_dict, output_dir)
+    save_for_streamlit(LogReg, xgb_model, scaler, feature_names, feature_stats, output_dir)
+
+    print("\n" + "=" * 60)
+    print("GENERATING FINAL PREDICTIONS")
+    print("=" * 60)
+
+    df_original = pd.read_csv(filename, skipinitialspace=True)
+    X_full = df_original.drop(['Gender', 'ProductCategory', 'PurchaseStatus'], axis=1)
+    X_full_scaled = scaler.transform(X_full)
+
+    df_original['Predicted_LR'] = LogReg.predict(X_full_scaled)
+    df_original['Probability_LR'] = LogReg.predict_proba(X_full_scaled)[:, 1]
+    df_original['Predicted_XGB'] = xgb_wrapper.predict(X_full_scaled)
+    df_original['Probability_XGB'] = xgb_wrapper.predict_proba(X_full_scaled)[:, 1]
+
+    df_original['Probability_Ensemble'] = (df_original['Probability_LR'] + df_original['Probability_XGB']) / 2
+    df_original['Predicted_Ensemble'] = (df_original['Probability_Ensemble'] > 0.5).astype(int)
+
+    output_file = os.path.join(output_dir, 'customer_predictions_enhanced.xlsx')
+    df_original.to_excel(output_file, index=False)
+    print(f"Enhanced predictions saved to {output_file}")
+
+    with open(os.path.join(output_dir, "project_summary_enhanced.txt"), "w") as f:
+        f.write("ENHANCED CUSTOMER PURCHASE PREDICTION MODEL - EXECUTIVE SUMMARY\n")
+        f.write("=" * 60 + "\n\n")
+        f.write("Project: FINAN 6520-090 Final Project\n")
+        f.write(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+
+        f.write("MODEL PERFORMANCE SUMMARY:\n")
+        f.write("-" * 40 + "\n")
+        f.write("Logistic Regression:\n")
+        f.write(f"  - ROC-AUC: {roc_auc_lr:.4f}\n")
+        f.write(f"  - Cross-validation AUC: {cv_scores_lr.mean():.3f}\n")
+        f.write(f"  - Estimated Profit: ${profit_lr:,.2f}\n\n")
+
+        f.write("XGBoost:\n")
+        f.write(f"  - ROC-AUC: {roc_auc_xgb:.4f}\n")
+        f.write(f"  - Cross-validation AUC: {xgb_cv_auc:.3f}\n")
+        f.write(f"  - Estimated Profit: ${profit_xgb:,.2f}\n\n")
+
+        f.write("KEY DELIVERABLES:\n")
+        f.write("-" * 40 + "\n")
+        f.write("1. Dual-model implementation with performance comparison\n")
+        f.write("2. SHAP-based explainability for regulatory compliance\n")
+        f.write("3. Evaluation metrics including business impact\n")
+        f.write("4. Serialized deployment assets\n")
+        f.write("5. Ensemble predictions combining both models\n\n")
+
+        f.write(f"All results saved to: {output_dir}/\n")
+
+    print(f"\n{'=' * 60}")
+    print("PROJECT COMPLETED SUCCESSFULLY")
+    print(f"All results saved to: {output_dir}/")
+    print(f"{'=' * 60}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,4 @@
+*.xlsx binary
+*.png binary
+*.pkl binary
+requirements.txt linguist-generated=true
