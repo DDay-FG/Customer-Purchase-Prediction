@@ -1,5 +1,14 @@
-# Python virtual environment
+# Python virtual environments
 venv/
+.venv/
+
+# Secrets and local environment files
+.env
+.env.*
+kaggle.json
+
+# OS metadata
+.DS_Store
 
 # Python cache files
 __pycache__/
